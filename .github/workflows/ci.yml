@@ -6,7 +6,8 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # The newest image no longer offers Python 3.9, which the client supports.
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]

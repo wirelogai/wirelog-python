@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import os
 import queue
 import threading
 import time
 import uuid
+import warnings
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -32,6 +34,8 @@ _RETRY_MAX_DELAY_S = 30.0
 _DEFAULT_FLUSH_INTERVAL = 2.0
 _DEFAULT_TIMEOUT = 30
 _DEFAULT_HOST = "https://api.wirelog.ai"
+_BUCKET_COUNT = 100000
+_MISSING = object()
 
 
 class WireLogError(Exception):
@@ -103,19 +107,37 @@ class WireLog:
         on_error: Callable[[Exception], None] | None = None,
         disabled: bool = False,
         rate_limit: RateLimitConfig | None = None,
+        environment: str = "production",
+        choice_seed: str | None = None,
         _now: Callable[[], float] | None = None,
     ) -> None:
         self.api_key = api_key or os.environ.get("WIRELOG_API_KEY", "")
+        self.choice_seed = (
+            choice_seed
+            or os.environ.get("WIRELOG_CHOICE_SEED", "")
+            or self.api_key
+        )
         self.host = (
             host or os.environ.get("WIRELOG_HOST", _DEFAULT_HOST)
         ).rstrip("/")
         self.timeout = timeout
         self.disabled = disabled
+        self.environment = environment or "production"
         self._on_error = on_error
         self._batch_size = min(max(batch_size, 1), 2000)
         self._flush_interval = flush_interval
         self._closed = False
         self._limiter = RateLimiter(rate_limit, now=_now)
+        self._now = _now or time.time
+        self._stats_lock = threading.RLock()
+        self._user_id: str | None = None
+        self._device_id: str | None = None
+        self._choice_subject_unit: str | None = None
+        self._choice_units: dict[str, str] = {}
+        self._choice_unit_warnings: set[str] = set()
+        self._sdk_stats: dict[str, int] = {
+            "exposure_count": 0,
+        }
 
         # Async mode: background thread + queue.
         self._async = flush_interval > 0
@@ -316,11 +338,116 @@ class WireLog:
             body["user_properties"] = user_properties
         if user_property_ops is not None:
             body["user_property_ops"] = user_property_ops
+        self._user_id = user_id
+        if device_id:
+            self._device_id = device_id
+        self._choice_subject_unit = "user_id"
         return self._post("/identify", body)
 
     def rate_limit_stats(self) -> RateLimitStats:
         """Return a snapshot of per-instance rate limiter drop counters."""
         return self._limiter.stats()
+
+    def visitor(self, device_id: str | None = None) -> str:
+        """Use the current anonymous visitor as the assignment unit for ``choice``."""
+        if device_id is not None:
+            if not device_id:
+                raise ValueError("wirelog: visitor requires non-empty device_id")
+            self._device_id = device_id
+        elif not self._device_id:
+            self._device_id = uuid.uuid4().hex[:24]
+        self._choice_subject_unit = "device_id"
+        return self._device_id
+
+    def choice(
+        self,
+        choice_key: str,
+        variants: list[Any],
+        **options: Any,
+    ) -> Any:
+        """Resolve a local choice and return only the selected value."""
+        return self.assignment(choice_key, variants, **options).get("value")
+
+    async def choice_async(
+        self,
+        choice_key: str,
+        variants: list[Any],
+        **options: Any,
+    ) -> Any:
+        """Async convenience wrapper for callers that prefer awaitable choices."""
+        return self.choice(choice_key, variants, **options)
+
+    def assignment(
+        self,
+        choice_key: str,
+        variants: list[Any],
+        *,
+        subject: dict[str, Any] | None = None,
+        unit: str | None = None,
+        seed: str | None = None,
+        choice_seed: str | None = None,
+        version: str | int | None = None,
+        salt: str | None = None,
+        weights: list[float] | None = None,
+        allocation: float = 100,
+        fallback: Any = _MISSING,
+        expose: bool = True,
+        environment: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a local choice and return the full assignment packet."""
+        assignment = self._evaluate_choice(
+            choice_key,
+            variants,
+            subject or {},
+            unit,
+            seed or choice_seed or self.choice_seed or self.api_key,
+            version,
+            salt,
+            weights,
+            allocation,
+            fallback,
+            environment or self.environment,
+        )
+        if expose:
+            self.expose(assignment, subject or {})
+        return assignment
+
+    def expose(
+        self,
+        assignment: dict[str, Any],
+        subject: dict[str, Any] | None = None,
+    ) -> bool:
+        """Log an explicit choice exposure through the existing event queue."""
+        if not assignment.get("exposure_allowed") or not assignment.get("choice_key"):
+            return False
+        subject = subject or {}
+        unit = _string(assignment.get("randomization_unit"))
+        user_id = _string(subject.get("user_id"))
+        device_id = _string(subject.get("device_id"))
+        session_id = _string(subject.get("session_id"))
+        if not user_id and unit == "user_id":
+            user_id = self._user_id or ""
+        if not device_id and unit == "device_id":
+            device_id = self._device_id or ""
+        self.track(
+            "wirelog.exposure",
+            user_id=user_id or None,
+            device_id=device_id or None,
+            session_id=session_id or None,
+            event_properties=_choice_exposure_props(
+                assignment,
+                _string(assignment.get("environment_key")) or self.environment,
+            ),
+            insert_id=_string(assignment.get("assignment_id")) or None,
+        )
+        with self._stats_lock:
+            self._sdk_stats["exposure_count"] += 1
+        return True
+
+    def choice_stats(self) -> dict[str, int]:
+        """Return local choice exposure counters."""
+        with self._stats_lock:
+            return dict(self._sdk_stats)
 
     def flush(self) -> None:
         """Flush all buffered events. Blocks until the queue is drained.
@@ -347,6 +474,166 @@ class WireLog:
         self._queue.put(None)
         self._flush_event.set()
         self._thread.join(timeout=10.0)
+
+    def _evaluate_choice(
+        self,
+        choice_key: str,
+        raw_variants: list[Any],
+        subject: dict[str, Any],
+        unit: str | None,
+        project_seed: str,
+        version: str | int | None,
+        salt: str | None,
+        weights: list[float] | None,
+        allocation: float,
+        fallback: Any,
+        environment: str,
+    ) -> dict[str, Any]:
+        variants = _normalize_choice_variants(raw_variants, weights)
+        fallback_value = (
+            fallback
+            if fallback is not _MISSING
+            else variants[0]["value"]
+            if variants
+            else None
+        )
+        if not choice_key or not variants:
+            return {
+                "choice_key": choice_key,
+                "value": fallback_value,
+                "reason": "invalid_choice",
+                "exposure_allowed": False,
+            }
+        resolved = self._resolve_choice_subject(subject, unit)
+        if not resolved or not resolved["key"]:
+            raise ValueError(
+                "wirelog.choice requires wirelog.identify(user_id), "
+                "wirelog.visitor(), or an explicit subject before assignment"
+            )
+
+        subject_key = resolved["key"]
+        self._warn_choice_unit_change(choice_key, resolved["unit"])
+        choice_salt = salt or choice_key
+        choice_version = _choice_version(variants, version, choice_salt)
+        allocation_bucket = _bucket(
+            project_seed,
+            environment,
+            choice_key,
+            f"{choice_salt}:allocation",
+            subject_key,
+        )
+        if not _in_allocation(allocation_bucket, allocation):
+            return {
+                "choice_key": choice_key,
+                "value": fallback_value,
+                "reason": "not_allocated",
+                "choice_version": choice_version,
+                "environment_key": environment,
+                "allocation_key": choice_key,
+                "randomization_unit": resolved["unit"],
+                "subject_key_hash": _subject_hash(subject_key),
+                "exposure_allowed": False,
+            }
+
+        selected = _pick_variant(
+            variants,
+            _bucket(
+                project_seed,
+                environment,
+                choice_key,
+                f"{choice_salt}:variant",
+                subject_key,
+            ),
+        )
+        if not selected:
+            return {
+                "choice_key": choice_key,
+                "value": fallback_value,
+                "reason": "default",
+                "choice_version": choice_version,
+                "environment_key": environment,
+                "allocation_key": choice_key,
+                "randomization_unit": resolved["unit"],
+                "subject_key_hash": _subject_hash(subject_key),
+                "exposure_allowed": False,
+            }
+
+        return {
+            "choice_key": choice_key,
+            "value": selected["value"],
+            "variant_key": selected["key"],
+            "variant_weight": selected["weight"],
+            "reason": "client_choice",
+            "choice_version": choice_version,
+            "environment_key": environment,
+            "assignment_id": _choice_assignment_id(
+                project_seed,
+                environment,
+                choice_key,
+                choice_version,
+                subject_key,
+            ),
+            "allocation_key": choice_key,
+            "randomization_unit": resolved["unit"],
+            "subject_key_hash": _subject_hash(subject_key),
+            "exposure_allowed": True,
+        }
+
+    def _resolve_choice_subject(
+        self,
+        subject: dict[str, Any],
+        unit: str | None,
+    ) -> dict[str, str] | None:
+        if unit:
+            return {"unit": unit, "key": self._choice_subject_value(subject, unit)}
+        for candidate in [
+            "user_id",
+            "device_id",
+            "account_id",
+            "org_id",
+            "session_id",
+            "custom_key",
+        ]:
+            value = _subject_value(subject, candidate)
+            if value:
+                return {"unit": candidate, "key": value}
+        if self._choice_subject_unit:
+            return {
+                "unit": self._choice_subject_unit,
+                "key": self._choice_subject_value(subject, self._choice_subject_unit),
+            }
+        return None
+
+    def _choice_subject_value(self, subject: dict[str, Any], unit: str) -> str:
+        explicit = _subject_value(subject, unit)
+        if explicit:
+            return explicit
+        if unit in {"user", "user_id"}:
+            return self._user_id or ""
+        if unit in {"device", "device_id"}:
+            return self._device_id or ""
+        return ""
+
+    def _warn_choice_unit_change(self, choice_key: str, unit: str) -> None:
+        previous = self._choice_units.get(choice_key)
+        if not previous:
+            self._choice_units[choice_key] = unit
+            return
+        if previous == unit:
+            return
+        warning_key = f"{choice_key}\x1f{unit}"
+        if warning_key in self._choice_unit_warnings:
+            return
+        self._choice_unit_warnings.add(warning_key)
+        warnings.warn(
+            (
+                f"wirelog.choice: choice {choice_key!r} used randomization unit "
+                f"{previous!r} and now {unit!r}. Use a stable unit per choice "
+                "key to preserve stickiness."
+            ),
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
     # --- Background worker ---
 
@@ -461,3 +748,174 @@ def _iso_now() -> str:
 
 def _is_retryable(status: int) -> bool:
     return status == 429 or 500 <= status < 600
+
+
+def _hash_bytes(*parts: str) -> bytes:
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).digest()
+
+
+def _bucket(
+    project_id: str,
+    environment: str,
+    entity_key: str,
+    salt: str,
+    subject_key: str,
+) -> int:
+    digest = _hash_bytes(project_id, environment, entity_key, salt, subject_key)
+    first64 = int.from_bytes(digest[:8], "big")
+    first53 = first64 >> 11
+    bucket = int((first53 / (1 << 53)) * _BUCKET_COUNT)
+    return min(bucket, _BUCKET_COUNT - 1)
+
+
+def _subject_hash(subject_key: str) -> str:
+    return "sha256:" + hashlib.sha256(subject_key.encode("utf-8")).hexdigest()
+
+
+def _choice_assignment_id(
+    project_id: str,
+    environment: str,
+    choice_key: str,
+    version: str,
+    subject_key: str,
+) -> str:
+    digest = _hash_bytes(project_id, environment, choice_key, version, subject_key)
+    return "chas_" + digest[:16].hex()
+
+
+def _subject_value(subject: dict[str, Any], unit: str) -> str:
+    aliases = {
+        "user": "user_id",
+        "device": "device_id",
+        "account": "account_id",
+        "org": "org_id",
+        "session": "session_id",
+        "thread": "thread_id",
+        "request": "request_id",
+        "custom": "custom_key",
+    }
+    key = aliases.get(unit, unit)
+    if key.startswith("attr."):
+        attrs = subject.get("attributes")
+        if isinstance(attrs, dict):
+            return _string(attrs.get(key[5:]))
+        return ""
+    return _string(subject.get(key))
+
+
+def _choice_variant_key(value: Any, index: int) -> str:
+    if isinstance(value, str) and value:
+        return value
+    if isinstance(value, (bool, int, float)):
+        return str(value).lower() if isinstance(value, bool) else str(value)
+    return f"v{index + 1}"
+
+
+def _normalize_choice_variants(
+    raw_variants: list[Any],
+    weights: list[float] | None,
+) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_variants):
+        value = raw
+        key = ""
+        weight = float(weights[index]) if weights and index < len(weights) else 0.0
+        if isinstance(raw, dict) and any(k in raw for k in ["value", "payload", "key", "weight"]):
+            value = raw["value"] if "value" in raw else raw.get("payload")
+            key = _string(raw.get("key")) or _choice_variant_key(value, index)
+            if weight == 0:
+                weight = float(raw.get("weight") or 0)
+        else:
+            key = _choice_variant_key(value, index)
+        if weight == 0:
+            weight = 1.0
+        normalized.append({"key": key, "value": value, "weight": weight})
+    return normalized
+
+
+def _choice_version(
+    variants: list[dict[str, Any]],
+    explicit: str | int | None,
+    salt: str,
+) -> str:
+    if explicit not in (None, ""):
+        return str(explicit)
+    try:
+        encoded = json.dumps(
+            _stable_choice_schema(variants, salt),
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+    except (TypeError, ValueError):
+        encoded = str(len(variants))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:12]
+
+
+def _stable_choice_schema(
+    variants: list[dict[str, Any]],
+    salt: str,
+) -> dict[str, Any]:
+    return {
+        "salt": salt,
+        "variants": [
+            {"key": variant["key"], "weight": variant["weight"]}
+            for variant in variants
+        ],
+    }
+
+
+def _pick_variant(variants: list[dict[str, Any]], bucket: int) -> dict[str, Any] | None:
+    if not variants:
+        return None
+    total = sum(max(float(variant.get("weight") or 0), 0) for variant in variants)
+    if total <= 0:
+        return None
+    point = (bucket / _BUCKET_COUNT) * total
+    cursor = 0.0
+    for variant in variants:
+        cursor += max(float(variant.get("weight") or 0), 0)
+        if point < cursor:
+            return variant
+    return variants[-1]
+
+
+def _in_allocation(bucket: int, allocation_percent: float) -> bool:
+    if allocation_percent >= 100:
+        return True
+    if allocation_percent <= 0:
+        return False
+    return bucket < round((allocation_percent / 100) * _BUCKET_COUNT)
+
+
+def _choice_exposure_props(
+    assignment: dict[str, Any],
+    environment: str,
+) -> dict[str, Any]:
+    return {
+        "environment_key": environment,
+        "choice_key": _string(assignment.get("choice_key")),
+        "choice_version": _string(assignment.get("choice_version")),
+        "choice_kind": "choice",
+        "variant_key": _string(assignment.get("variant_key")),
+        "variant_weight": str(assignment.get("variant_weight", "")),
+        "randomization_unit": _string(assignment.get("randomization_unit")),
+        "subject_key_hash": _string(assignment.get("subject_key_hash")),
+        "assignment_id": _string(assignment.get("assignment_id")),
+        "allocation_key": _string(assignment.get("allocation_key")),
+        "reason": _string(assignment.get("reason")),
+        "payload_hash": _payload_hash(assignment.get("value")),
+    }
+
+
+def _payload_hash(value: Any) -> str:
+    if value is None:
+        return ""
+    try:
+        encoded = json.dumps(value, separators=(",", ":"), sort_keys=True)
+    except (TypeError, ValueError):
+        return ""
+    return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _string(value: Any) -> str:
+    return value if isinstance(value, str) else ""

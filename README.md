@@ -31,6 +31,45 @@ wl.identify("alice@acme.org", device_id="dev_abc", user_properties={"plan": "pro
 wl.close()
 ```
 
+## Choices
+
+The Python SDK runs lightweight experiments with local `choice()` assignment and
+no per-choice network call. Exposure events go through the same `track()` path,
+queue, and rate limiter.
+
+```python
+wl = WireLog(api_key="sk_...", environment="production")
+wl.identify("u_123")
+
+h1 = wl.choice(
+    "landing_h1",
+    [
+        {"key": "welcome", "value": "landing.h1.welcome"},
+        {"key": "best", "value": "landing.h1.best"},
+    ],
+)
+assignment = wl.assignment(
+    "checkout_cta",
+    [
+        {"key": "control", "value": "Start free", "weight": 50},
+        {"key": "direct", "value": "Build now", "weight": 50},
+    ],
+)
+
+print(h1, assignment["variant_key"])
+```
+
+Use `wl.assignment(..., expose=False)` when you need the full decision packet
+without logging `wirelog.exposure`. Use `wl.visitor()` before `choice()` for
+anonymous visitor-level assignment, or pass `subject={"account_id": "acct_123"}`
+with `unit="account_id"` for account-level assignment.
+
+For internationalization, keep variant `key` stable and use `value` for the
+translation key or localized payload. Generated `choice_version` ignores
+`value`, so translation edits do not rebucket users while keys and weights are
+unchanged. Set `choice_seed="proj_..."` on `WireLog(...)` to preserve assignment
+across API key rotation.
+
 ## Design Principles
 
 This client is designed to **never break your application**:
@@ -62,6 +101,8 @@ wl = WireLog(
     queue_size=10000,              # Max buffered events
     on_error=lambda e: print(e),   # Background error callback
     disabled=False,                # True = track() is a no-op
+    environment="production",      # Choice exposure environment label
+    choice_seed="proj_...",        # Stable choice seed; defaults to api_key
 )
 ```
 
@@ -91,6 +132,26 @@ Run a pipe DSL query. Format: `"llm"` (Markdown), `"json"`, or `"csv"`.
 ### `wl.identify(user_id, *, device_id, user_properties, user_property_ops)`
 
 Bind a device to a user and/or update profile properties.
+
+### `wl.visitor(device_id=None)`
+
+Use an anonymous visitor as the default assignment unit for subsequent
+`choice()` calls.
+
+### `wl.choice(choice_key, variants, **options)`
+
+Resolve a local choice and return only the selected value. Variants can be raw
+values or objects with `key`, `value`, and `weight`.
+
+### `wl.assignment(choice_key, variants, **options)`
+
+Resolve a local choice and return the full assignment packet. Options include
+`subject`, `unit`, `seed`, `choice_seed`, `version`, `salt`, `weights`,
+`allocation`, `fallback`, `expose`, and `environment`.
+
+### `wl.expose(assignment, subject)` / `wl.choice_stats()`
+
+Log a previously returned assignment and inspect choice exposure counters.
 
 ### `wl.flush()`
 

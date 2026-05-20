@@ -165,6 +165,10 @@ class RateLimiter:
         self._hour = _WindowCounter(3600.0, 12)
         self._day = _WindowCounter(86400.0, 24)
 
+    def unlock_in_child(self) -> None:
+        """Replace the lock after a fork, when a lost thread may hold it."""
+        self._lock = threading.Lock()
+
     @staticmethod
     def _apply_defaults(cfg: RateLimitConfig) -> RateLimitConfig:
         return RateLimitConfig(
@@ -269,17 +273,16 @@ def parse_retry_after(header: str | None, now_epoch: float | None = None) -> flo
     except ValueError:
         pass
     else:
-        return float(seconds) if seconds > 0 else 0.0
+        # Far beyond any wait a client makes, and small enough for a float.
+        return float(min(seconds, 1 << 31)) if seconds > 0 else 0.0
 
     # HTTP-date form (RFC 1123).
     from email.utils import parsedate_to_datetime
 
     try:
-        when = parsedate_to_datetime(header)
-    except (TypeError, ValueError):
-        return 0.0
-    if when is None:
+        timestamp = parsedate_to_datetime(header).timestamp()
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
         return 0.0
     epoch = now_epoch if now_epoch is not None else time.time()
-    delta = when.timestamp() - epoch
+    delta = timestamp - epoch
     return float(delta) if delta > 0 else 0.0

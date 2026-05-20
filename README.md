@@ -2,6 +2,8 @@
 
 [WireLog](https://wirelog.ai) analytics client for Python. **Zero dependencies** — stdlib only.
 
+> **Release copy:** This repository is copied from [`clients/python`](https://github.com/wirelogai/wirelog/tree/main/clients/python) in the WireLog repository. Please open issues and pull requests there.
+
 > Headless alternative to PostHog, Amplitude, and Mixpanel — designed for agents instead of dashboards.
 
 ## Install
@@ -15,7 +17,7 @@ pip install wirelog
 ```python
 from wirelog import WireLog
 
-wl = WireLog(api_key="sk_your_secret_key")
+wl = WireLog(api_key="sk_your_secret_key", host="https://wirelog.example.com")
 
 # Track an event (non-blocking, batched automatically)
 wl.track("signup", user_id="u_123", event_properties={"plan": "free"})
@@ -25,7 +27,7 @@ result = wl.query("signup | last 7d | count by day")
 print(result)
 
 # Identify a user (bind device → user, set profile)
-wl.identify("alice@acme.org", device_id="dev_abc", user_properties={"plan": "pro"})
+wl.identify("alice@example.com", device_id="dev_abc", user_properties={"plan": "pro"})
 
 # Flush remaining events on shutdown
 wl.close()
@@ -38,7 +40,7 @@ no per-choice network call. Exposure events go through the same `track()` path,
 queue, and rate limiter.
 
 ```python
-wl = WireLog(api_key="sk_...", environment="production")
+wl = WireLog(api_key="sk_...", host="https://wirelog.example.com", environment="production")
 wl.identify("u_123")
 
 h1 = wl.choice(
@@ -79,12 +81,13 @@ This client is designed to **never break your application**:
 - **Bounded memory**: Queue capped at 10,000 events — oldest events are dropped when full
 - **Retry with backoff**: Transient failures (429, 5xx) are retried up to 3 times
 - **Graceful shutdown**: `close()` flushes remaining events; also works as a context manager
+- **Your key stays with your server**: Redirects are never followed; one is an error that asks for the final address
 - **Background thread**: Flush worker is a daemon thread — won't block process exit
 
 ## Context Manager
 
 ```python
-with WireLog(api_key="sk_...") as wl:
+with WireLog(api_key="sk_...", host="https://wirelog.example.com") as wl:
     wl.track("signup", user_id="u_123")
 # Events are flushed automatically on exit
 ```
@@ -94,7 +97,7 @@ with WireLog(api_key="sk_...") as wl:
 ```python
 wl = WireLog(
     api_key="sk_...",              # Falls back to WIRELOG_API_KEY env var
-    host="https://api.wirelog.ai", # Falls back to WIRELOG_HOST env var
+    host="https://wirelog.example.com",  # Required: your server. Falls back to WIRELOG_HOST
     timeout=30,                    # HTTP timeout in seconds
     flush_interval=2.0,            # Seconds between auto-flushes (0 = sync mode)
     batch_size=10,                 # Max events per batch
@@ -111,7 +114,7 @@ wl = WireLog(
 Set `flush_interval=0` to send each `track()` call immediately (blocking):
 
 ```python
-wl = WireLog(api_key="sk_...", flush_interval=0)
+wl = WireLog(api_key="sk_...", host="https://wirelog.example.com", flush_interval=0)
 result = wl.track("signup", user_id="u_123")  # blocks, returns {"accepted": 1}
 ```
 
@@ -153,21 +156,21 @@ Resolve a local choice and return the full assignment packet. Options include
 
 Log a previously returned assignment and inspect choice exposure counters.
 
-### `wl.flush()`
+### `wl.flush(timeout=30.0)`
 
-Flush all buffered events. Blocks until the queue is drained.
+Send all buffered events, waiting at most `timeout` seconds. Returns whether they all left the buffer in time. An event that the server refuses leaves it too, and `on_error` hears about it.
 
 ### `wl.close()`
 
-Flush remaining events and stop the background thread. Idempotent.
+Flush remaining events and stop the background thread. Waits at most 10 seconds. Idempotent.
 
 ## Zero Dependencies
 
-This library uses only the Python standard library (`urllib.request`, `json`, `threading`, `queue`, `time`, `uuid`, `os`). No `requests`, no `httpx`, no `urllib3`. It works out of the box on any Python 3.9+ installation.
+This library uses only the Python standard library (`urllib.request`, `json`, `threading`, `time`, `uuid`, `os`). No `requests`, no `httpx`, no `urllib3`. It works out of the box on any Python 3.9+ installation.
 
 ## Learn More
 
 - [WireLog](https://wirelog.ai) — headless analytics for agents and LLMs
-- [Why WireLog vs PostHog/Amplitude](https://docs.wirelog.ai/guides/vs-posthog/) — comparison guide
+- [Coming from PostHog, Amplitude, or Mixpanel](https://docs.wirelog.ai/guides/migration/)
 - [Query language docs](https://docs.wirelog.ai/query-language/overview/)
 - [API reference](https://docs.wirelog.ai/reference/api/)

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import unittest
 import warnings
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 from typing import Any
+from unittest import mock
 
 from wirelog import WireLog
 from wirelog.client import _bucket, _choice_assignment_id, _subject_hash
@@ -124,7 +126,7 @@ class TestWireLogClient(unittest.TestCase):
         client = self._client()
 
         result = client.track(
-            "ai_usage_charged",
+            "purchase",
             user_id="u_123",
             origin="server",
             client_originated=False,
@@ -156,15 +158,15 @@ class TestWireLogClient(unittest.TestCase):
         client = self._client()
 
         result = client.identify(
-            "alice@acme.org",
+            "alice@example.com",
             device_id="dev_123",
-            user_properties={"email": "alice@acme.org", "plan": "pro"},
+            user_properties={"email": "alice@example.com", "plan": "pro"},
         )
 
         self.assertEqual(result, {"ok": True})
         self.assertEqual(MockHandler.last_request["path"], "/identify")
         self.assertEqual(
-            MockHandler.last_request["body"]["user_id"], "alice@acme.org"
+            MockHandler.last_request["body"]["user_id"], "alice@example.com"
         )
         self.assertEqual(
             MockHandler.last_request["body"]["device_id"], "dev_123"
@@ -181,14 +183,24 @@ class TestWireLogClient(unittest.TestCase):
             MockHandler.last_request["headers"]["X-Api-Key"], "sk_test_key"
         )
 
-    def test_constructor_defaults(self) -> None:
-        client = WireLog()
-        self.assertEqual(client.host, "https://api.wirelog.ai")
+    def test_host_is_required(self) -> None:
+        with mock.patch.dict(os.environ, clear=True):
+            with self.assertRaisesRegex(ValueError, "host is required"):
+                WireLog(api_key="sk_test")
+            disabled = WireLog(api_key="sk_test", disabled=True)
+            self.assertIsNone(disabled.track("ignored"))
+            with self.assertRaisesRegex(ValueError, "host is required"):
+                disabled.query("* | count")
+
+    def test_host_from_environment(self) -> None:
+        with mock.patch.dict(os.environ, {"WIRELOG_HOST": "https://wirelog.example.com/"}, clear=True):
+            client = WireLog(flush_interval=0)
+        self.assertEqual(client.host, "https://wirelog.example.com")
         self.assertEqual(client.api_key, "")
 
     def test_host_trailing_slash_stripped(self) -> None:
-        client = WireLog(api_key="sk_test", host="https://api.wirelog.ai/")
-        self.assertEqual(client.host, "https://api.wirelog.ai")
+        client = WireLog(api_key="sk_test", host="https://wirelog.example.com/")
+        self.assertEqual(client.host, "https://wirelog.example.com")
 
     def test_choice_requires_explicit_subject(self) -> None:
         client = self._client()
